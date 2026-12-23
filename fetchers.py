@@ -1,7 +1,12 @@
-"""Live schedule fetchers for Man Utd, Pakistan Cricket, F1, and UFC."""
+"""Live schedule fetchers for Man Utd, Pakistan Cricket, F1, and UFC.
+
+Uses cloud-friendly public sources (GitHub raw JSON/ICS, fixtur.es, Cricbuzz)
+so deployments on Railway/Render/Fly.io never hit datacenter IP blocks.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -14,7 +19,7 @@ HEADERS = {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     ),
-    "Accept": "application/json,text/html;q=0.9,*/*;q=0.8",
+    "Accept": "application/json,text/calendar,text/html;q=0.9,*/*;q=0.8",
 }
 
 TIMEOUT = 15
@@ -52,7 +57,6 @@ SPORT_META = {
 
 
 def _to_iso_utc(dt_str: str) -> str:
-    """Normalize ISO timestamp string to YYYY-MM-DDTHH:MM:SSZ."""
     s = dt_str.strip()
     if s.endswith("Z"):
         s = s[:-1] + "+00:00"
@@ -74,112 +78,134 @@ def _ms_to_iso_utc(ms: int | str) -> str:
     return dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _map_espn_status(status_obj: dict[str, Any] | None) -> str:
-    if not status_obj:
-        return "scheduled"
-    st = status_obj.get("type", {}) or {}
-    state = (st.get("state") or "").lower()
-    name = (st.get("name") or "").lower()
-    if "postponed" in name:
-        return "postponed"
-    if "canceled" in name or "cancelled" in name:
-        return "cancelled"
-    if state == "in":
-        return "live"
-    if state == "post":
-        return "completed"
-    return "scheduled"
+def _ics_unescape(val: str) -> str:
+    return (
+        val.replace("\\n", "\n")
+        .replace("\\N", "\n")
+        .replace("\\,", ",")
+        .replace("\\;", ";")
+        .replace("\\\\", "\\")
+    )
+
+
+def _parse_ics_datetime(raw: str) -> tuple[str | None, bool]:
+    """Parse ICS DTSTART/DTEND value -> (iso_utc, is_all_day)."""
+    s = raw.strip()
+    if re.fullmatch(r"\d{8}", s):
+        dt = datetime.strptime(s, "%Y%m%d").replace(tzinfo=timezone.utc)
+        return dt.isoformat().replace("+00:00", "Z"), True
+    if re.fullmatch(r"\d{8}T\d{6}Z", s):
+        dt = datetime.strptime(s, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        return dt.isoformat().replace("+00:00", "Z"), False
+    if re.fullmatch(r"\d{8}T\d{6}", s):
+        dt = datetime.strptime(s, "%Y%m%dT%H%M%S").replace(tzinfo=timezone.utc)
+        return dt.isoformat().replace("+00:00", "Z"), False
+    return None, False
+
+
+def _parse_ics_events(ics_text: str) -> list[dict[str, str]]:
+    """Minimal RFC 5545 VEVENT parser with line unfolding."""
+    # Unfold CRLF/LF + space/tab continuation lines
+    raw_lines = ics_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines: list[str] = []
+    for ln in raw_lines:
+        if ln.startswith((" ", "\t")) and lines:
+            lines[-1] += ln[1:]
+        else:
+            lines.append(ln)
+
+    events: list[dict[str, str]] = []
+    cur: dict[str, str] | None = None
+    for ln in lines:
+        if ln == "BEGIN:VEVENT":
+            cur = {}
+        elif ln == "END:VEVENT":
+            if cur is not None:
+                events.append(cur)
+                cur = None
+        elif cur is not None and ":" in ln:
+            key_part, val = ln.split(":", 1)
+            key = key_part.split(";", 1)[0].upper()
+            cur[key] = _ics_unescape(val)
+    return events
+
+
+def _short_id(raw: str) -> str:
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def fetch_man_utd() -> list[dict[str, Any]]:
-    """Fetch upcoming Manchester United fixtures across major competitions via ESPN."""
-    leagues = [
-        ("eng.1", "Premier League"),
-        ("eng.fa", "FA Cup"),
-        ("eng.league_cup", "EFL Cup"),
-        ("uefa.champions", "UEFA Champions League"),
-        ("uefa.europa", "UEFA Europa League"),
-        ("uefa.europa.conf", "UEFA Conference League"),
-    ]
-    seen: set[str] = set()
-    events: list[dict[str, Any]] = []
+    """Fetch upcoming Manchester United fixtures via fixtur.es public ICS feed."""
+    now = datetime.now(timezone.utc)
+    cutoff_iso = (now - timedelta(days=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    for slug, fallback_comp in leagues:
-        url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{slug}/teams/360/schedule?fixture=true"
-        try:
-            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
-            if r.status_code != 200:
-                continue
-            data = r.json()
-        except Exception:
+    r = requests.get("https://ics.fixtur.es/v2/manchester-united.ics", headers=HEADERS, timeout=TIMEOUT)
+    r.raise_for_status()
+    vevents = _parse_ics_events(r.text)
+
+    events: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for ve in vevents:
+        start_raw = ve.get("DTSTART", "")
+        start_utc, all_day = _parse_ics_datetime(start_raw)
+        if not start_utc or start_utc < cutoff_iso:
             continue
 
-        for ev in data.get("events", []):
-            eid = str(ev.get("id", ""))
-            if not eid or eid in seen:
-                continue
-            seen.add(eid)
-
-            date_raw = ev.get("date")
-            if not date_raw:
-                continue
-            start_utc = _to_iso_utc(date_raw)
+        end_raw = ve.get("DTEND", "")
+        end_utc, _ = _parse_ics_datetime(end_raw) if end_raw else (None, False)
+        if not end_utc or end_utc <= start_utc:
             end_utc = _add_hours_iso(start_utc, 2.0)
 
-            comp_info = (ev.get("competitions") or [{}])[0]
-            venue_obj = comp_info.get("venue") or {}
-            venue_parts = [
-                venue_obj.get("fullName", ""),
-                (venue_obj.get("address") or {}).get("city", ""),
-            ]
-            venue = ", ".join(p for p in venue_parts if p)
+        raw_uid = ve.get("UID") or f"{start_utc}:{ve.get('SUMMARY', '')}"
+        uid = f"man_utd:{_short_id(raw_uid)}"
+        if uid in seen:
+            continue
+        seen.add(uid)
 
-            # Build clear match title: Home vs Away
-            competitors = comp_info.get("competitors") or []
-            home = next((c for c in competitors if c.get("homeAway") == "home"), None)
-            away = next((c for c in competitors if c.get("homeAway") == "away"), None)
-            if home and away:
-                h_name = (home.get("team") or {}).get("displayName", "Home")
-                a_name = (away.get("team") or {}).get("displayName", "Away")
-                title = f"{h_name} vs {a_name}"
-                is_home = str((home.get("team") or {}).get("id", "")) == "360"
-                subtitle = "Home" if is_home else "Away"
-            else:
-                title = ev.get("name") or "Manchester United Match"
-                subtitle = ""
+        title = (ve.get("SUMMARY") or "Manchester United Match").strip()
+        # Normalize "Team A - Team B" -> "Team A vs Team B"
+        if " - " in title:
+            title = title.replace(" - ", " vs ", 1)
 
-            league_obj = ev.get("league") or {}
-            competition = league_obj.get("name") or fallback_comp
-            status = _map_espn_status(comp_info.get("status") or ev.get("status"))
-            link = ""
-            for l in ev.get("links", []):
-                if l.get("href"):
-                    link = l["href"]
-                    break
+        venue = (ve.get("LOCATION") or "").strip()
+        desc = (ve.get("DESCRIPTION") or "").strip()
+        # Clean promotional footer from fixtur.es description
+        desc_lines = [
+            ln for ln in desc.splitlines()
+            if "fixtur.es" not in ln.lower() and "buy me a coffee" not in ln.lower()
+        ]
+        clean_desc = "\n".join(desc_lines).strip() or title
 
-            events.append(
-                {
-                    "uid": f"man_utd:{eid}",
-                    "sport": "man_utd",
-                    "title": title,
-                    "subtitle": subtitle,
-                    "competition": competition,
-                    "start_utc": start_utc,
-                    "end_utc": end_utc,
-                    "all_day": False,
-                    "venue": venue,
-                    "description": f"{competition}\n{title}" + (f"\nVenue: {venue}" if venue else ""),
-                    "status": status,
-                    "source": "ESPN",
-                    "source_url": link,
-                }
-            )
+        status = "scheduled"
+        st_raw = (ve.get("STATUS") or "").upper()
+        if st_raw == "CANCELLED":
+            status = "cancelled"
+        elif "postponed" in title.lower():
+            status = "postponed"
+
+        events.append(
+            {
+                "uid": uid,
+                "sport": "man_utd",
+                "title": title,
+                "subtitle": "Football",
+                "competition": "Manchester United Fixture",
+                "start_utc": start_utc,
+                "end_utc": end_utc,
+                "all_day": all_day,
+                "venue": venue,
+                "description": clean_desc,
+                "status": status,
+                "source": "fixtur.es",
+                "source_url": "https://fixtur.es/en/team/manchester-united",
+            }
+        )
 
     return events
 
 
 def _extract_balanced_json(text: str, start_idx: int) -> str | None:
-    """Extract a balanced JSON object/array starting at start_idx."""
     if start_idx < 0 or start_idx >= len(text):
         return None
     opener = text[start_idx]
@@ -209,14 +235,11 @@ def _extract_balanced_json(text: str, start_idx: int) -> str | None:
 
 
 def fetch_pakistan_cricket() -> list[dict[str, Any]]:
-    """Fetch upcoming Pakistan international cricket matches from Cricbuzz schedule payload."""
+    """Fetch upcoming Pakistan international cricket matches from Cricbuzz."""
     url = "https://www.cricbuzz.com/cricket-team/pakistan/3/schedule"
     r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
     r.raise_for_status()
-    raw = r.text
-
-    # Unescape Next.js RSC payload fragments where matchDetailsMap is embedded
-    unescaped = raw.replace('\\"', '"').replace("\\\\", "\\")
+    unescaped = r.text.replace('\\"', '"').replace("\\\\", "\\")
 
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -252,24 +275,21 @@ def fetch_pakistan_cricket() -> list[dict[str, Any]]:
 
         match_format = (info.get("matchFormat") or "").upper()
         end_ms = info.get("endDate")
+        hrs = 8.0 if match_format == "ODI" else (4.0 if "T20" in match_format else 8.0)
         if end_ms:
             try:
                 end_utc = _ms_to_iso_utc(end_ms)
-                # Sanity check: ensure end is after start
                 if end_utc <= start_utc:
-                    raise ValueError("end <= start")
+                    end_utc = _add_hours_iso(start_utc, hrs)
             except Exception:
-                hrs = 8.0 if match_format == "ODI" else (4.0 if "T20" in match_format else 8.0)
                 end_utc = _add_hours_iso(start_utc, hrs)
         else:
-            hrs = 8.0 if match_format == "ODI" else (4.0 if "T20" in match_format else 8.0)
             end_utc = _add_hours_iso(start_utc, hrs)
 
         match_desc = info.get("matchDesc") or ""
         series_name = info.get("seriesName") or "International Cricket"
         venue_info = info.get("venueInfo") or {}
-        venue_parts = [venue_info.get("ground", ""), venue_info.get("city", "")]
-        venue = ", ".join(p for p in venue_parts if p)
+        venue = ", ".join(p for p in [venue_info.get("ground", ""), venue_info.get("city", "")] if p)
 
         title = f"{t1_name} vs {t2_name}"
         if match_desc:
@@ -313,238 +333,133 @@ def fetch_pakistan_cricket() -> list[dict[str, Any]]:
 
 
 def fetch_f1(include_sessions: bool = True) -> list[dict[str, Any]]:
-    """Fetch F1 race calendar for current & next year via ESPN (supplemented by Jolpica)."""
+    """Fetch F1 calendar via sportstimes/f1 GitHub JSON (cloud-friendly, full session times)."""
     now = datetime.now(timezone.utc)
     years = [now.year, now.year + 1]
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
 
+    session_labels = {
+        "fp1": ("Practice 1", 1.0),
+        "fp2": ("Practice 2", 1.0),
+        "fp3": ("Practice 3", 1.0),
+        "sprintQualifying": ("Sprint Qualifying", 1.0),
+        "sprint": ("Sprint Race", 1.0),
+        "qualifying": ("Qualifying", 1.25),
+        "gp": ("Race", 2.0),
+    }
+
     for year in years:
-        # 1. Try ESPN F1 calendar
-        espn_url = f"https://site.api.espn.com/apis/site/v2/sports/racing/f1/scoreboard?dates={year}"
+        url = f"https://raw.githubusercontent.com/sportstimes/f1/main/_db/f1/{year}.json"
         try:
-            r = requests.get(espn_url, headers=HEADERS, timeout=TIMEOUT)
-            if r.status_code == 200:
-                data = r.json()
-                for ev in data.get("events", []):
-                    eid = str(ev.get("id", ""))
-                    if not eid:
-                        continue
-                    gp_name = ev.get("name") or ev.get("shortName") or f"F1 Grand Prix {year}"
-                    circuit_info = ev.get("circuit") or {}
-                    venue_parts = [
-                        circuit_info.get("fullName", ""),
-                        (circuit_info.get("address") or {}).get("city", ""),
-                        (circuit_info.get("address") or {}).get("country", ""),
-                    ]
-                    venue = ", ".join(p for p in venue_parts if p)
-
-                    session_label_map = {
-                        "FP1": "Practice 1",
-                        "FP2": "Practice 2",
-                        "FP3": "Practice 3",
-                        "SS": "Sprint Qualifying",
-                        "SQ": "Sprint Qualifying",
-                        "SR": "Sprint Race",
-                        "SPR": "Sprint Race",
-                        "QUAL": "Qualifying",
-                        "RACE": "Race",
-                    }
-                    competitions = ev.get("competitions") or []
-                    race_comp = None
-                    session_comps: list[tuple[dict[str, Any], str]] = []
-                    for c in competitions:
-                        ctype = ((c.get("type") or {}).get("abbreviation") or "").upper()
-                        cname = ((c.get("type") or {}).get("text") or "").lower()
-                        label = session_label_map.get(ctype) or (c.get("type") or {}).get("text") or ctype
-                        if ctype == "RACE" or "race" in cname and ctype not in ("SR", "SPR"):
-                            race_comp = c
-                        elif ctype in session_label_map or any(
-                            k in cname for k in ("qualifying", "sprint", "practice")
-                        ):
-                            session_comps.append((c, label or "Session"))
-
-                    if include_sessions and session_comps:
-                        for sc, st_label in session_comps:
-                            sc_id = str(sc.get("id", ""))
-                            sc_date = sc.get("date")
-                            if not sc_date:
-                                continue
-                            uid = f"f1:{eid}:{sc_id}"
-                            if uid in seen:
-                                continue
-                            seen.add(uid)
-                            start_utc = _to_iso_utc(sc_date)
-                            end_utc = _add_hours_iso(start_utc, 1.0 if "practice" in st_label.lower() else 1.25)
-                            events.append(
-                                {
-                                    "uid": uid,
-                                    "sport": "f1",
-                                    "title": f"{gp_name} — {st_label}",
-                                    "subtitle": st_label,
-                                    "competition": f"Formula 1 {year}",
-                                    "start_utc": start_utc,
-                                    "end_utc": end_utc,
-                                    "all_day": False,
-                                    "venue": venue,
-                                    "description": f"Formula 1 {year}\n{gp_name} ({st_label})" + (f"\nCircuit: {venue}" if venue else ""),
-                                    "status": _map_espn_status(sc.get("status")),
-                                    "source": "ESPN",
-                                    "source_url": f"https://www.espn.com/f1/race/_/id/{eid}",
-                                }
-                            )
-
-                    # Main Race (or weekend event if no separate race session)
-                    target = race_comp or ev
-                    race_date = target.get("date") or ev.get("date")
-                    if not race_date:
-                        continue
-                    uid = f"f1:{eid}:race"
-                    if uid in seen:
-                        continue
-                    seen.add(uid)
-                    start_utc = _to_iso_utc(race_date)
-                    end_utc = _add_hours_iso(start_utc, 2.0)
-                    label = "Race" if race_comp else "Grand Prix Weekend"
-                    events.append(
-                        {
-                            "uid": uid,
-                            "sport": "f1",
-                            "title": f"{gp_name}" + (" — Race" if race_comp else ""),
-                            "subtitle": label,
-                            "competition": f"Formula 1 {year}",
-                            "start_utc": start_utc,
-                            "end_utc": end_utc,
-                            "all_day": False,
-                            "venue": venue,
-                            "description": f"Formula 1 {year}\n{gp_name} ({label})" + (f"\nCircuit: {venue}" if venue else ""),
-                            "status": _map_espn_status(target.get("status") or ev.get("status")),
-                            "source": "ESPN",
-                            "source_url": f"https://www.espn.com/f1/race/_/id/{eid}",
-                        }
-                    )
+            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+            if r.status_code != 200:
+                continue
+            data = r.json()
         except Exception:
-            pass
+            continue
 
-        # 2. If ESPN had no events for this year, fall back to Jolpica/Ergast
-        if not any(e["competition"] == f"Formula 1 {year}" for e in events):
-            try:
-                jurl = f"https://api.jolpi.ca/ergast/f1/{year}.json"
-                r = requests.get(jurl, headers=HEADERS, timeout=TIMEOUT)
-                if r.status_code == 200:
-                    races = r.json().get("MRData", {}).get("RaceTable", {}).get("Races", [])
-                    for rc in races:
-                        rd = rc.get("round", "")
-                        name = rc.get("raceName", f"F1 Round {rd}")
-                        date_str = rc.get("date")
-                        time_str = rc.get("time") or "14:00:00Z"
-                        if not date_str:
-                            continue
-                        start_utc = _to_iso_utc(f"{date_str}T{time_str}")
-                        end_utc = _add_hours_iso(start_utc, 2.0)
-                        circ = rc.get("Circuit") or {}
-                        loc = circ.get("Location") or {}
-                        venue = ", ".join(p for p in [circ.get("circuitName", ""), loc.get("locality", ""), loc.get("country", "")] if p)
-                        uid = f"f1:jolpica:{year}:{rd}:race"
-                        if uid in seen:
-                            continue
-                        seen.add(uid)
-                        events.append(
-                            {
-                                "uid": uid,
-                                "sport": "f1",
-                                "title": f"{name} — Race",
-                                "subtitle": f"Round {rd}",
-                                "competition": f"Formula 1 {year}",
-                                "start_utc": start_utc,
-                                "end_utc": end_utc,
-                                "all_day": False,
-                                "venue": venue,
-                                "description": f"Formula 1 {year} (Round {rd})\n{name}" + (f"\nCircuit: {venue}" if venue else ""),
-                                "status": "scheduled",
-                                "source": "Jolpica F1",
-                                "source_url": rc.get("url", ""),
-                            }
-                        )
-            except Exception:
-                pass
+        for race in data.get("races", []):
+            rd = race.get("round", "")
+            slug = race.get("slug") or f"round-{rd}"
+            raw_name = race.get("name") or f"Round {rd}"
+            gp_name = raw_name if "grand prix" in raw_name.lower() else f"{raw_name} Grand Prix"
+            venue = (race.get("location") or "").strip()
+            sessions = race.get("sessions") or {}
+            canceled = bool(race.get("canceled", False))
+            status = "cancelled" if canceled else "scheduled"
+
+            for s_key, s_dt in sessions.items():
+                if not s_dt:
+                    continue
+                if not include_sessions and s_key != "gp":
+                    continue
+                label, dur_hrs = session_labels.get(s_key, (s_key.title(), 1.25))
+                start_utc = _to_iso_utc(s_dt)
+                end_utc = _add_hours_iso(start_utc, dur_hrs)
+                # Keep ":race" suffix for main race so UI/filter can toggle sessions cleanly
+                uid_suffix = "race" if s_key == "gp" else s_key
+                uid = f"f1:{year}:{slug}:{uid_suffix}"
+                if uid in seen:
+                    continue
+                seen.add(uid)
+
+                events.append(
+                    {
+                        "uid": uid,
+                        "sport": "f1",
+                        "title": f"{gp_name} — {label}",
+                        "subtitle": f"Round {rd} · {label}",
+                        "competition": f"Formula 1 {year}",
+                        "start_utc": start_utc,
+                        "end_utc": end_utc,
+                        "all_day": False,
+                        "venue": venue,
+                        "description": (
+                            f"Formula 1 {year} (Round {rd})\n"
+                            f"{gp_name} — {label}"
+                            + (f"\nLocation: {venue}" if venue else "")
+                        ),
+                        "status": status,
+                        "source": "F1 Calendar",
+                        "source_url": "https://f1calendar.com/",
+                    }
+                )
 
     return events
 
 
 def fetch_ufc() -> list[dict[str, Any]]:
-    """Fetch upcoming UFC events via ESPN scoreboard over the next 240 days."""
+    """Fetch upcoming UFC events via clarencechaan/ufc-cal GitHub ICS (includes full fight cards)."""
     now = datetime.now(timezone.utc)
-    start_str = (now - timedelta(days=1)).strftime("%Y%m%d")
-    end_str = (now + timedelta(days=240)).strftime("%Y%m%d")
-    url = f"https://site.api.espn.com/apis/site/v2/sports/mma/ufc/scoreboard?dates={start_str}-{end_str}&limit=100"
+    cutoff_iso = (now - timedelta(days=1)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
+    r = requests.get("https://raw.githubusercontent.com/clarencechaan/ufc-cal/ics/UFC.ics", headers=HEADERS, timeout=TIMEOUT)
     r.raise_for_status()
-    data = r.json()
+    vevents = _parse_ics_events(r.text)
 
     events: list[dict[str, Any]] = []
     seen: set[str] = set()
 
-    for ev in data.get("events", []):
-        eid = str(ev.get("id", ""))
-        if not eid or eid in seen:
+    for ve in vevents:
+        start_raw = ve.get("DTSTART", "")
+        start_utc, all_day = _parse_ics_datetime(start_raw)
+        if not start_utc or start_utc < cutoff_iso:
             continue
-        seen.add(eid)
 
-        date_raw = ev.get("date")
-        if not date_raw:
+        end_raw = ve.get("DTEND", "")
+        end_utc, _ = _parse_ics_datetime(end_raw) if end_raw else (None, False)
+        if not end_utc or end_utc <= start_utc:
+            end_utc = _add_hours_iso(start_utc, 4.0)
+
+        raw_uid = ve.get("UID") or f"{start_utc}:{ve.get('SUMMARY', '')}"
+        uid = f"ufc:{_short_id(raw_uid)}"
+        if uid in seen:
             continue
-        start_utc = _to_iso_utc(date_raw)
-        end_utc = _add_hours_iso(start_utc, 4.0)
+        seen.add(uid)
 
-        name = ev.get("name") or ev.get("shortName") or "UFC Event"
-        comps = ev.get("competitions") or []
-        venue = ""
-        if comps:
-            vobj = comps[0].get("venue") or {}
-            addr = vobj.get("address") or {}
-            venue = ", ".join(p for p in [vobj.get("fullName", ""), addr.get("city", ""), addr.get("country", "")] if p)
-
-        # Pull top bout as subtitle if available
-        main_event = ""
-        if comps:
-            last_comp = comps[-1]
-            fighters = [
-                ((c.get("athlete") or {}).get("displayName") or "")
-                for c in (last_comp.get("competitors") or [])
-            ]
-            fighters = [f for f in fighters if f]
-            if len(fighters) == 2:
-                main_event = f"{fighters[0]} vs {fighters[1]}"
-
-        is_ppv = bool(re.match(r"^UFC\s+\d+", name, re.IGNORECASE))
+        title = (ve.get("SUMMARY") or "UFC Event").strip()
+        is_ppv = bool(re.match(r"^UFC\s+\d+", title, re.IGNORECASE))
         competition = "UFC PPV" if is_ppv else "UFC Fight Night"
-        link = ""
-        for l in ev.get("links", []):
-            if l.get("href"):
-                link = l["href"]
-                break
+        venue = (ve.get("LOCATION") or "").strip()
+        desc = (ve.get("DESCRIPTION") or "").strip()
+        source_url = raw_uid if raw_uid.startswith("http") else "https://www.ufc.com/events"
 
         events.append(
             {
-                "uid": f"ufc:{eid}",
+                "uid": uid,
                 "sport": "ufc",
-                "title": name,
-                "subtitle": main_event or competition,
+                "title": title,
+                "subtitle": competition,
                 "competition": competition,
                 "start_utc": start_utc,
                 "end_utc": end_utc,
-                "all_day": False,
+                "all_day": all_day,
                 "venue": venue,
-                "description": (
-                    f"{name}\n"
-                    + (f"Main Event: {main_event}\n" if main_event else "")
-                    + (f"Venue: {venue}" if venue else "")
-                ).strip(),
-                "status": _map_espn_status(ev.get("status")),
-                "source": "ESPN",
-                "source_url": link,
+                "description": desc or title,
+                "status": "cancelled" if (ve.get("STATUS") or "").upper() == "CANCELLED" else "scheduled",
+                "source": "UFC Calendar",
+                "source_url": source_url,
             }
         )
 
@@ -555,7 +470,6 @@ def fetch_all(
     enabled_sports: list[str] | None = None,
     f1_include_sessions: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Fetch schedules for enabled sports. Returns (events, per_sport_report)."""
     targets = enabled_sports or list(SPORT_META.keys())
     all_events: list[dict[str, Any]] = []
     report: dict[str, dict[str, Any]] = {}
