@@ -1,0 +1,270 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sports Calendar</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="18" rx="3"></rect>
+            <line x1="16" y1="2" x2="16" y2="6"></line>
+            <line x1="8" y1="2" x2="8" y2="6"></line>
+            <line x1="3" y1="10" x2="21" y2="10"></line>
+          </svg>
+        </div>
+        <div>
+          <h1>Sports Calendar</h1>
+          <p class="subtitle">Man Utd · Pakistan Cricket · F1 · UFC</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btnLogs" class="btn btn-ghost" title="Activity log">Log</button>
+        <button id="btnRefresh" class="btn btn-secondary">
+          <span class="btn-icon" id="refreshIcon">↻</span>
+          <span id="refreshLabel">Refresh</span>
+        </button>
+        <button id="btnGoogle" class="btn btn-primary">
+          <span class="status-dot" id="googleDot"></span>
+          <span id="googleBtnLabel">Sync Google Calendar</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Next Up Highlight -->
+    <section id="nextUpSection" class="next-up hidden">
+      <div class="next-up-left">
+        <span class="next-up-label">NEXT UP</span>
+        <div class="next-up-title-row">
+          <span class="sport-badge" id="nextUpBadge"></span>
+          <h2 id="nextUpTitle"></h2>
+        </div>
+        <p class="next-up-meta" id="nextUpMeta"></p>
+      </div>
+      <div class="next-up-right">
+        <div class="countdown" id="nextUpCountdown"></div>
+        <div class="next-up-date" id="nextUpDate"></div>
+      </div>
+    </section>
+
+    <!-- Sync Banner (shown when signed in & calendar selected) -->
+    <section id="syncBar" class="sync-bar hidden">
+      <div class="sync-bar-info">
+        <span class="sync-indicator"></span>
+        <span>Syncing to <strong id="syncCalName">Calendar</strong></span>
+        <span class="sync-bar-sep">·</span>
+        <span id="syncSummaryText">Auto-updates automatically</span>
+      </div>
+      <div class="sync-bar-actions">
+        <button id="btnChangeCal" class="btn btn-ghost btn-sm">Settings</button>
+        <button id="btnSyncNow" class="btn btn-primary btn-sm">Sync Now</button>
+      </div>
+    </section>
+
+    <!-- Controls: Sport Filters + Search -->
+    <section class="controls">
+      <div class="filter-pills" id="filterPills">
+        <button class="pill active" data-sport="all">
+          All <span class="pill-count" id="count-all">0</span>
+        </button>
+        <button class="pill" data-sport="man_utd">
+          <span class="dot" style="background:#DA291C"></span>
+          Man Utd <span class="pill-count" id="count-man_utd">0</span>
+        </button>
+        <button class="pill" data-sport="pakistan_cricket">
+          <span class="dot" style="background:#016D3C"></span>
+          Pakistan Cricket <span class="pill-count" id="count-pakistan_cricket">0</span>
+        </button>
+        <button class="pill" data-sport="f1">
+          <span class="dot" style="background:#E10600"></span>
+          F1 <span class="pill-count" id="count-f1">0</span>
+        </button>
+        <button class="pill" data-sport="ufc">
+          <span class="dot" style="background:#2563EB"></span>
+          UFC <span class="pill-count" id="count-ufc">0</span>
+        </button>
+      </div>
+
+      <div class="search-wrap">
+        <input id="searchInput" type="search" placeholder="Search match, venue, series..." autocomplete="off">
+      </div>
+    </section>
+
+    <!-- Timeline -->
+    <main id="timeline" class="timeline">
+      <div class="empty-state">
+        <p>Loading upcoming events…</p>
+      </div>
+    </main>
+
+    <footer class="footer">
+      <span id="tzInfo"></span>
+      <span id="lastRefreshInfo">Updated automatically</span>
+    </footer>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- Google Calendar Sync Modal -->
+  <div id="googleModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="googleModalTitle">
+    <div class="modal-backdrop" data-close="googleModal"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div>
+          <h3 id="googleModalTitle">Sync to Google Calendar</h3>
+          <p class="modal-sub">Sign in with Google to sync to any calendar on your account, or subscribe with a live URL.</p>
+        </div>
+        <button class="icon-btn" data-close="googleModal" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body">
+        <!-- Tabs -->
+        <div class="tabs">
+          <button class="tab active" data-tab="direct">Sign in with Google</button>
+          <button class="tab" data-tab="ics">Subscribe URL (.ics)</button>
+        </div>
+
+        <!-- Tab: Sign in with Google -->
+        <div id="tab-direct" class="tab-panel">
+          <!-- Signed Out State -->
+          <div id="signedOutView" class="card-section auth-box">
+            <div class="auth-box-title">Connect your Google account</div>
+            <p class="hint">
+              Pick any calendar linked to your Google account (or create a dedicated one). New events are added and rescheduled events update automatically.
+            </p>
+            <div id="googleLoginWrap">
+              <a id="btnSignInGoogle" class="btn btn-google" href="/auth/login">
+                <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
+                  <path fill="#FFC107" d="M43.6 20.5H42V20H24v8h11.3C33.7 32.6 29.3 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 12.9 4 4 12.9 4 24s8.9 20 20 20 20-8.9 20-20c0-1.3-.1-2.4-.4-3.5z"/>
+                  <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 7.9 3.1l5.7-5.7C34 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+                  <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.3 0-9.7-3.4-11.3-8l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+                  <path fill="#1976D2" d="M43.6 20.5H42V20H24v8h11.3c-.8 2.2-2.2 4.1-4.1 5.6l6.2 5.2C41 35.5 44 30.2 44 24c0-1.3-.1-2.4-.4-3.5z"/>
+                </svg>
+                <span>Continue with Google</span>
+              </a>
+            </div>
+            <div id="googleNotConfiguredMsg" class="notice hidden">
+              Google Sign-In isn't enabled on this server yet. The site owner needs to add <code>GOOGLE_CLIENT_ID</code> and <code>GOOGLE_CLIENT_SECRET</code> in hosting settings. Meanwhile, anyone can use the <strong>Subscribe URL (.ics)</strong> tab!
+            </div>
+          </div>
+
+          <!-- Signed In State -->
+          <div id="signedInView" class="hidden">
+            <div class="card-section">
+              <div class="connected-row">
+                <div>
+                  <div class="connected-email" id="connectedEmail">Google Account</div>
+                  <div class="hint-sm" id="connectedName">Signed in</div>
+                </div>
+                <button class="btn btn-ghost btn-sm" id="btnSignOut">Sign out</button>
+              </div>
+            </div>
+
+            <div class="card-section">
+              <div class="section-head">
+                <strong>Choose Google Calendar</strong>
+                <button class="btn btn-ghost btn-sm" id="btnReloadCals">Refresh list</button>
+              </div>
+              <div class="picker-row">
+                <select id="calendarSelect"></select>
+                <button class="btn btn-primary btn-sm" id="btnSaveAndSync">Sync Now</button>
+              </div>
+              <div class="create-cal-row">
+                <input id="newCalName" type="text" placeholder="Or create a new calendar (e.g. My Sports)">
+                <button class="btn btn-secondary btn-sm" id="btnCreateCal">+ Create</button>
+              </div>
+            </div>
+
+            <div class="card-section">
+              <div class="section-head">
+                <strong>Which events to sync</strong>
+              </div>
+              <div class="sport-checks">
+                <label class="checkbox-row"><input type="checkbox" class="sync-sport-check" value="man_utd" checked> Manchester United</label>
+                <label class="checkbox-row"><input type="checkbox" class="sync-sport-check" value="pakistan_cricket" checked> Pakistan Cricket</label>
+                <label class="checkbox-row"><input type="checkbox" class="sync-sport-check" value="f1" checked> Formula 1</label>
+                <label class="checkbox-row"><input type="checkbox" class="sync-sport-check" value="ufc" checked> UFC</label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="prefF1Sessions" checked>
+                <span>Include F1 Practice, Qualifying &amp; Sprint sessions</span>
+              </label>
+              <div class="prefs-grid" style="margin-top:10px;">
+                <label>
+                  Event reminder
+                  <select id="prefReminder">
+                    <option value="0">No reminder</option>
+                    <option value="15">15 minutes before</option>
+                    <option value="30">30 minutes before</option>
+                    <option value="60">1 hour before</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row-actions">
+                <button class="btn btn-secondary btn-sm" id="btnSavePrefs">Save Preferences</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab: Subscribe URL (.ics) — No Sign-In Required -->
+        <div id="tab-ics" class="tab-panel hidden">
+          <div class="card-section">
+            <strong>Live Calendar URL (No login required)</strong>
+            <p class="hint">
+              Copy this link and add it in Google Calendar under <strong>Other calendars (+) → From URL</strong>. Google Calendar automatically stays updated when new events are announced.
+            </p>
+            <div class="sport-checks" id="icsSportChecks">
+              <label class="checkbox-row"><input type="checkbox" class="ics-sport-check" value="man_utd" checked> Man Utd</label>
+              <label class="checkbox-row"><input type="checkbox" class="ics-sport-check" value="pakistan_cricket" checked> Pakistan Cricket</label>
+              <label class="checkbox-row"><input type="checkbox" class="ics-sport-check" value="f1" checked> F1</label>
+              <label class="checkbox-row"><input type="checkbox" class="ics-sport-check" value="ufc" checked> UFC</label>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="icsF1Sessions" checked>
+              <span>Include F1 Practice, Qualifying &amp; Sprint sessions</span>
+            </label>
+            <div class="copy-row" style="margin-top:10px;">
+              <code id="icsUrlText">/feed.ics</code>
+              <button class="btn btn-primary btn-sm" id="btnCopyIcs">Copy URL</button>
+            </div>
+            <div class="ics-actions">
+              <a id="btnDownloadIcs" class="btn btn-secondary btn-sm" href="/feed.ics?download=1">Download .ics file</a>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Activity Log Modal -->
+  <div id="logsModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="logsModalTitle">
+    <div class="modal-backdrop" data-close="logsModal"></div>
+    <div class="modal-card modal-card-sm">
+      <div class="modal-header">
+        <div>
+          <h3 id="logsModalTitle">Activity Log</h3>
+          <p class="modal-sub">Recent schedule updates and calendar syncs.</p>
+        </div>
+        <button class="icon-btn" data-close="logsModal" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body" id="logsList">
+        <p class="hint">No activity yet.</p>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

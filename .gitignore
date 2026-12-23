@@ -1,0 +1,14 @@
+# Local database & secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+google_credentials.json
+google_token.json
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
