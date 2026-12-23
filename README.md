@@ -40,12 +40,12 @@ Visitors never see Client IDs or secrets—only a clean **Continue with Google**
 2. Configure **OAuth consent screen** (External). Add test users while testing, or publish the app when ready.
 3. Create an **OAuth 2.0 Client ID** (type: **Web application**) and add this **Authorized redirect URI**:
    ```text
-   https://YOUR-LIVE-DOMAIN/auth/callback
+   https://muqti.onrender.com/auth/callback
    ```
 4. Add these environment variables on your host:
    - `GOOGLE_CLIENT_ID`
    - `GOOGLE_CLIENT_SECRET`
-   - `PUBLIC_BASE_URL` (e.g. `https://sports-calendar.onrender.com`)
+   - `PUBLIC_BASE_URL` (`https://muqti.onrender.com`)
    - `AUTO_SYNC_HOURS` (default `6`)
    - `SPORTS_CAL_DATA_DIR` (e.g. `/app/data`)
 
